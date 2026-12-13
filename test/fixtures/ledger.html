@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ledger: every row accounted for</title>
+<!-- A page where nothing can go missing unnoticed. 120 rows of 50px, each with a strip on the left
+     and one on the right whose colour encodes the row number, so a lost, repeated or cut-off row is
+     caught exactly. Around them, everything that has broken full-page captures on real sites:
+       - quiet, near-empty stretches on one side (Linear, Stripe: were taken for a sidebar and cut);
+       - a sticky sidebar taller than its content, and sticky section headings (MDN, Wikipedia);
+       - mandatory scroll snapping and smooth scrolling;
+       - a header inside a closed shadow root;
+       - a full-window consent wall that lets the page scroll behind it;
+       - a section that only arrives once you've scrolled to the bottom (Vercel's footer);
+       - content revealed by script a moment after it enters the window. -->
+<style>
+  html { scroll-behavior: smooth; scroll-snap-type: y mandatory; }
+  body { margin: 0; background: #0b0c10; color: #888; font: 14px/1.4 system-ui, sans-serif; }
+  .row { height: 50px; position: relative; scroll-snap-align: start; }
+  .row i, .row b { position: absolute; top: 0; height: 50px; width: 40px; }
+  .row i { left: 0; } .row b { right: 0; }
+  .row span { position: absolute; left: 45%; top: 14px; opacity: 0; transition: opacity .4s; }
+  .row.seen span { opacity: 1; }
+  .side { position: sticky; top: 60px; height: 300px; width: 120px; margin: 0 0 -300px 60px; background: #ff00c8; z-index: 2; }
+  .wall { position: fixed; inset: 0; z-index: 50; pointer-events: auto; }
+  .wall div { position: absolute; left: 50%; top: 40%; width: 300px; height: 160px; margin-left: -150px; background: #ffd60a; }
+</style>
+</head>
+<body>
+  <site-header></site-header>
+  <div class="side"></div>
+  <main></main>
+  <div class="wall"><div></div></div>
+  <script>
+    customElements.define('site-header', class extends HTMLElement {
+      connectedCallback() {
+        this.attachShadow({ mode: 'closed' }).innerHTML = '<div style="position:fixed;top:0;left:40px;right:40px;height:40px;background:#00e5ff;z-index:9"></div>';
+      }
+    });
+    const main = document.querySelector('main');
+    const seen = new IntersectionObserver((es) => es.forEach((e) => e.isIntersecting && setTimeout(() => e.target.classList.add('seen'), 150)), { threshold: 1 });
+    const colour = (n) => `rgb(${40 + (n % 12) * 16}, ${40 + Math.floor(n / 12) * 16}, 90)`;
+    const add = (from, to) => {
+      for (let n = from; n < to; n++) {
+        const r = document.createElement('div');
+        r.className = 'row';
+        r.innerHTML = `<i style="background:${colour(n)}"></i><b style="background:${colour(n)}"></b><span>Row ${n}</span>`;
+        main.append(r);
+        seen.observe(r);
+      }
+    };
+    add(0, 100);
+    let grown = false;
+    addEventListener('scroll', () => {
+      if (!grown && scrollY + innerHeight > document.documentElement.scrollHeight - 60) { grown = true; setTimeout(() => add(100, 120), 120); }
+    });
+  </script>
+</body>
+</html>

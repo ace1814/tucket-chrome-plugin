@@ -11,23 +11,26 @@ const PANEL_FILES = [
 
 const CAPTURE_GAP_MS = 520;      // Chrome allows two captureVisibleTab calls per second.
 const SETTLE_MS = 250;           // Let the page's own scroll handlers run (LinkedIn debounces ~180ms).
-const OVERLAP = 0.75;            // Step by 75% of what's visible: the overlap is where bars are detected.
-const MIN_STEP_CSS = 120;        // Never crawl: even a mostly-covered window moves at least this far.
-const LAZY_STEP_MS = 90;         // Dwell per screen on the pre-pass that wakes lazy images.
-const MAX_FRAMES = 90;           // Infinite feeds never end; stop somewhere sensible (screens overlap by 20%).
-const MAX_CHUNK_HEIGHT = 20000;  // Canvas limits: past this, split into several images.
-const MAX_CHUNK_AREA = 200_000_000;
-const DIFF_THRESHOLD = 8;        // total channel change that counts as "this pixel is not the same"
-const MOVED_SHARE = 0.02;        // share of a line that must change for it to count as moving
-const FLAT_RANGE = 12;           // a line this uniform proves nothing either way
-const SHIFT_THRESHOLD = 30;      // looser: scrolled content lands on a slightly different sub-pixel
-const DETAIL_THRESHOLD = 24;     // a pixel this different from its neighbours is an edge or a letter
-const COLUMN_DECAY = 0.5;        // weight of a column's older evidence against the newest pair
+const STEP = 0.85;               // Each screen gives its top 85%. Content at the very foot of a window is
+                                 // often still fading in or loading; the next screen has it higher up.
+const LAZY_STEP_MS = 120;        // Dwell per screen on the first trip down that wakes lazy content.
+const MAX_FRAMES = 90;           // Infinite feeds never end; stop somewhere sensible.
+const GROWTH = 1.6;              // A page may get this much taller while it's captured (late sections).
+const MAX_CHUNK_HEIGHT = 32000;  // Past this, split into several images. Canvases go to 65,535 rows, but
+const MAX_CHUNK_AREA = 120_000_000; // a service worker shouldn't hold more than about half a gigabyte.
 
 let job = null;
 let lastCaptureAt = 0;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// The browser sometimes never answers (a sleeping display, a page stuck on a dialog). Without a
+// limit the capture would hang, and every one after it would be told one is already running.
+function within(ms, promise, what) {
+  let timer = 0;
+  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(what)), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
 
 chrome.runtime.onInstalled.addListener(({ reason }) => {
   if (reason === 'install') chrome.tabs.create({ url: chrome.runtime.getURL('src/welcome/welcome.html') });
@@ -210,7 +213,7 @@ async function inject(tabId, files) {
 }
 
 async function call(tabId, path, ...args) {
-  const [res] = await chrome.scripting.executeScript({
+  const running = chrome.scripting.executeScript({
     target: { tabId },
     args: [path, args],
     func: (path, args) => {
@@ -218,6 +221,8 @@ async function call(tabId, path, ...args) {
       return globalThis.__tg[ns][fn](...args);
     },
   });
+  // Choosing an area takes as long as the person likes; everything else should be quick.
+  const [res] = await (path === 'region.select' ? running : within(45_000, running, 'PAGE_BUSY'));
   return res?.result;
 }
 
@@ -232,10 +237,12 @@ async function captureTab(tabId, windowId, before) {
     if (!tab.active) throw new Error('TAB_SWITCHED');
     lastCaptureAt = Date.now();
     try {
-      return await chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
+      return await within(8000, chrome.tabs.captureVisibleTab(windowId, { format: 'png' }), 'Failed to capture: no answer');
     } catch (err) {
-      if (attempt < 3 && /MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|quota/i.test(String(err?.message))) {
-        await sleep(800);
+      // Too soon after the last one, or a hiccup (the window was covered for a moment, the screen was
+      // waking up): the next try usually works, and one bad frame shouldn't lose the capture.
+      if (attempt < 4 && /MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|quota|readback|failed to capture|unknown error/i.test(String(err?.message))) {
+        await sleep(600 * (attempt + 1));
         continue;
       }
       throw err;
@@ -246,242 +253,6 @@ async function captureTab(tabId, windowId, before) {
 async function toBitmap(dataUrl) {
   const blob = await (await fetch(dataUrl)).blob();
   return createImageBitmap(blob);
-}
-
-// Which part of the window actually scrolls, measured from pixels rather than believed from the
-// DOM. App shells keep their sidebar and composer in a full-window fixed container, LinkedIn reveals
-// a bar on scroll, sticky rails stop moving: none of that is visible in the markup, all of it is
-// visible in the screens.
-//
-// Screens overlap: the top of each later screen shows what was at the bottom of the earlier one,
-// dy rows lower. Within that overlap every pixel gives evidence:
-//   scrolled — it reappears dy rows away on the other screen: content;
-//   stayed   — it's in the same place on both and did not scroll: pinned to the window;
-//   neither or both — flat, repeating, or animating: no evidence.
-// Pinned bars live at the window's edges, never its middle (floating widgets are fixed and already
-// hidden), so the overlap is all that's needed: it gives the later screen's top edge and the
-// earlier screen's bottom edge. Columns are judged over the same rows; a sidebar never scrolls.
-//
-// Returns { cols: { x, w } | null, top, bottom } in screen pixels: `top` where the later screen's
-// content starts, `bottom` where the earlier screen's content ends.
-async function measurePair(earlier, later, dom, scrolledBy, hint = null, step = 4) {
-  const w = Math.max(1, Math.floor(earlier.width / step));
-  const h = Math.max(1, Math.floor(earlier.height / step));
-  const canvas = new OffscreenCanvas(w, h);
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(earlier, 0, 0, w, h);
-  const E = ctx.getImageData(0, 0, w, h).data;
-  ctx.clearRect(0, 0, w, h);
-  ctx.drawImage(later, 0, 0, w, h);
-  const L = ctx.getImageData(0, 0, w, h).data;
-
-  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-  const x0 = clamp(Math.floor(dom.x / step), 0, w - 1);
-  const x1 = clamp(Math.ceil((dom.x + dom.w) / step) - 1, 0, w - 1);
-  const y0 = clamp(Math.floor(dom.y / step), 0, h - 1);
-  const y1 = clamp(Math.ceil((dom.y + dom.h) / step) - 1, 0, h - 1);
-  const dy = Math.round(scrolledBy / step);
-  const unknown = { cols: null, top: dom.y, bottom: dom.y + dom.h, colStates: null };
-  if (x1 <= x0 || y1 <= y0 || dy <= 0 || dy >= y1 - y0 - 4) return unknown;
-
-  const px = (D, x, y) => (y * w + x) * 4;
-  const dist = (P, x, yp, Q, yq) => {
-    const i = px(P, x, yp), j = px(Q, x, yq);
-    return Math.abs(P[i] - Q[j]) + Math.abs(P[i + 1] - Q[j + 1]) + Math.abs(P[i + 2] - Q[j + 2]);
-  };
-  const near = (P, x, yp, Q, yq) => {
-    let best = 765;
-    for (let k = -1; k <= 1; k++) {
-      const y = yq + k;
-      if (y >= 0 && y < h) best = Math.min(best, dist(P, x, yp, Q, y));
-    }
-    return best < SHIFT_THRESHOLD;
-  };
-  // Only pixels with detail (an edge, a letter) are evidence. A flat pixel matching a flat pixel is
-  // coincidence: alternating section backgrounds line up by chance all the time.
-  const detailed = (P, x, y) => x + 1 < w && y + 1 < h
-    && dist(P, x, y, P, y + 1) + dist(P, x, y, P, y) + Math.abs(P[px(P, x, y)] - P[px(P, x + 1, y)])
-      + Math.abs(P[px(P, x, y) + 1] - P[px(P, x + 1, y) + 1]) + Math.abs(P[px(P, x, y) + 2] - P[px(P, x + 1, y) + 2]) >= DETAIL_THRESHOLD;
-  // Evidence for a pixel of the later screen at row y (its twin on the earlier screen is y + dy).
-  const laterVote = (x, y) => {
-    if (!detailed(L, x, y)) return 0;
-    const stayed = dist(L, x, y, E, y) < DIFF_THRESHOLD;
-    const scrolled = near(L, x, y, E, y + dy);
-    return scrolled && !stayed ? 1 : stayed && !scrolled ? -1 : 0;
-  };
-  // Evidence for a pixel of the earlier screen at row y (its twin on the later screen is y − dy).
-  const earlierVote = (x, y) => {
-    if (!detailed(E, x, y)) return 0;
-    const stayed = dist(E, x, y, L, y) < DIFF_THRESHOLD;
-    const scrolled = near(E, x, y, L, y - dy);
-    return scrolled && !stayed ? 1 : stayed && !scrolled ? -1 : 0;
-  };
-  const state = (from, to, voteAt) => {
-    let up = 0, down = 0;
-    for (let i = from; i <= to; i++) {
-      const v = voteAt(i);
-      if (v > 0) up++;
-      else if (v < 0) down++;
-    }
-    const n = to - from + 1;
-    if (up / n >= MOVED_SHARE && up > down) return 'moved';
-    // A bar is pinned across its width: nearly all of its detail stays put. A line where a little
-    // stayed but more scrolled is content passing a sticky sliver, not a bar.
-    if (down / n >= MOVED_SHARE && down >= 2 * up) return 'pinned';
-    return 'quiet';
-  };
-
-  const zoneEnd = Math.min(y1, y0 + (y1 - y0) - dy - 1);   // later screen rows that overlap
-
-  // A bar's plain padding (a composer's top, a header's bottom) has no detail, so no evidence; but it
-  // is flat and in the bar's own colour, running on from the bar. Walk from the bar's detailed row
-  // across such rows (never past `limit`) so the padding goes with the bar.
-  const rowTone = (P, y, l, r) => {
-    let sum = 0, min = 765, max = 0;
-    for (let x = l; x <= r; x++) {
-      const i = px(P, x, y);
-      const v = P[i] + P[i + 1] + P[i + 2];
-      sum += v;
-      if (v < min) min = v;
-      if (v > max) max = v;
-    }
-    return { mean: sum / (r - l + 1), flat: max - min < FLAT_RANGE };
-  };
-  const padding = (P, from, dir, limit, l, r) => {
-    let y = from;
-    let tone = null;
-    while (y !== limit) {
-      const t = rowTone(P, y, l, r);
-      if (!t.flat || (tone !== null && Math.abs(t.mean - tone) >= FLAT_RANGE)) break;
-      tone ??= t.mean;
-      y += dir;
-    }
-    return y;
-  };
-  const middle = (from, to) => {
-    const inset = Math.floor((to - from + 1) * 0.1);
-    return [from + inset, to - inset];
-  };
-
-  // 1. Top of the later screen, judged across the columns known so far (or the whole width):
-  //    scanning up from the end of the overlap, the first pinned row ends the content; the band
-  //    starts at the first moving row below it, or below the bar's padding.
-  const hinted = hint
-    ? [clamp(Math.floor(hint.x / step), x0, x1), clamp(Math.ceil((hint.x + hint.w) / step) - 1, x0, x1)]
-    : [x0, x1];
-  let [midL, midR] = middle(hinted[0], hinted[1]);
-  let top = y0;
-  {
-    let lastMoved = -1;
-    for (let y = zoneEnd; y >= y0; y--) {
-      const st = state(midL, midR, (x) => laterVote(x, y));
-      if (st === 'pinned') { top = lastMoved >= 0 ? lastMoved : padding(L, y + 1, 1, zoneEnd + 1, midL, midR); break; }
-      if (st === 'moved') lastMoved = y;
-    }
-  }
-
-  // 2. Columns, judged only on the overlap rows below that top edge: a header runs across every
-  //    column, and letting its text vote would make content columns look pinned. The stretch
-  //    between pinned columns with the most scrolling in it wins. Each column's verdict is returned
-  //    too, so the capture can vote on columns across every pair of screens.
-  let cols = null;
-  const colStates = new Int8Array(x1 - x0 + 1);
-  const colTop = Math.min(top, zoneEnd);
-  {
-    let cur = null;
-    const close = () => { if (cur?.moved && (!cols || cur.moved > cols.moved)) cols = cur; cur = null; };
-    for (let x = x0; x <= x1; x++) {
-      const st = zoneEnd - colTop >= 6 ? state(colTop, zoneEnd, (y) => laterVote(x, y)) : 'quiet';
-      colStates[x - x0] = st === 'moved' ? 1 : st === 'pinned' ? -1 : 0;
-      if (st === 'pinned') { close(); continue; }
-      cur ||= { from: x, to: x, moved: 0 };
-      cur.to = x;
-      if (st === 'moved') cur.moved++;
-    }
-    close();
-  }
-  // No column had scrolling detail in the overlap (a sparse page): fall back to the columns known
-  // so far, or the whole width. A pinned bar brings its own evidence either way.
-  const sure = !!cols;
-  cols ||= { from: hinted[0], to: hinted[1] };
-  [midL, midR] = middle(cols.from, cols.to);
-
-  // 3. Bottom of the earlier screen: scanning down from where its overlap begins, the first pinned
-  //    row ends the content; the band ends after the last moving row above it, or above the bar's
-  //    padding.
-  let bottom = y1 + 1;
-  {
-    let lastMoved = -1;
-    for (let y = y0 + dy; y <= y1; y++) {
-      const st = state(midL, midR, (x) => earlierVote(x, y));
-      if (st === 'pinned') { bottom = lastMoved >= 0 ? lastMoved + 1 : padding(E, y - 1, -1, y0 + dy - 1, midL, midR) + 1; break; }
-      if (st === 'moved') lastMoved = y;
-    }
-  }
-
-  const edges = { top: top * step, bottom: Math.min(bottom * step, earlier.height) };
-  // Most of the window pinned is not a layout anyone builds: a misreading, so keep what was known.
-  const columns = { colStates, colStart: x0, colStep: step };
-  if (edges.bottom - edges.top < dom.h * 0.35) return { ...unknown, ...columns, suspect: true };
-  const colsPx = { x: cols.from * step, w: Math.min((cols.to - cols.from + 1) * step, earlier.width - cols.from * step) };
-  // Only a sliver of the window moving means something else moved (a video, an ad): keep the edges,
-  // drop the columns.
-  if (!sure || colsPx.w < dom.w * 0.3) return { cols: null, ...edges, ...columns };
-  return { cols: colsPx, ...edges, ...columns };
-}
-
-// Columns decided by a running vote over the pairs of screens so far, recent ones counting most
-// (each older vote is worth half). A column is the page's side (a sidebar, a sticky rail) only when
-// most of the weighted evidence in it says pinned. One misreading can't cut real content, and a
-// rail that moved on the first scroll and stuck afterwards is outvoted by the very next pair.
-class ColumnVote {
-  constructor(view) {
-    this.view = view;
-    this.pinned = null;
-    this.seen = null;
-  }
-
-  add(pair) {
-    if (!pair.colStates) return;
-    if (!this.pinned) {
-      this.start = pair.colStart;
-      this.step = pair.colStep;
-      this.pinned = new Float32Array(pair.colStates.length);
-      this.seen = new Float32Array(pair.colStates.length);
-    }
-    const n = Math.min(this.pinned.length, pair.colStates.length);
-    for (let i = 0; i < n; i++) {
-      const v = pair.colStates[i];
-      this.seen[i] = this.seen[i] * COLUMN_DECAY + (v !== 0 ? 1 : 0);
-      this.pinned[i] = this.pinned[i] * COLUMN_DECAY + (v < 0 ? 1 : 0);
-    }
-  }
-
-  // The widest-evidence stretch of columns that aren't sides, in screen pixels; the whole view
-  // before anything is known.
-  // Once content columns have been found they're kept through a screen that can't tell (a wide
-  // table, a blank stretch), rather than falling back to the whole width and repeating the sidebars.
-  get cols() {
-    const fallback = this.lastGood || { x: this.view.x, w: this.view.w };
-    if (!this.pinned) return fallback;
-    let best = null;
-    let cur = null;
-    const close = () => { if (cur && (!best || cur.moved > best.moved)) best = cur; cur = null; };
-    for (let i = 0; i < this.pinned.length; i++) {
-      const side = this.seen[i] > 0.01 && this.pinned[i] * 2 > this.seen[i];
-      if (side) { close(); continue; }
-      cur ||= { from: i, to: i, moved: 0 };
-      cur.to = i;
-      cur.moved += this.seen[i] - this.pinned[i];
-    }
-    close();
-    if (!best) return fallback;
-    const x = (this.start + best.from) * this.step;
-    const w = Math.min((best.to - best.from + 1) * this.step, this.view.x + this.view.w - x);
-    if (w < this.view.w * 0.3) return fallback;
-    this.lastGood = { x, w };
-    return this.lastGood;
-  }
 }
 
 async function crop(bmp, sx, sy, w, h) {
@@ -496,6 +267,9 @@ function friendlyError(err) {
   if (/cannot be scripted|Cannot access|chrome:\/\/|edge:\/\/|brave:\/\/|extensions gallery|permission/i.test(msg)) {
     return 'The browser doesn’t let extensions capture this page.';
   }
+  if (msg === 'PAGE_BUSY') return 'The page stopped responding. Reload it and try again.';
+  if (/frame .*removed|no tab with id|no frame with id|context invalidated/i.test(msg)) return 'The page changed while it was being captured. Try again once it has loaded.';
+  if (/readback|failed to capture/i.test(msg)) return 'The browser couldn’t take the picture. Keep the window in view and try again.';
   return `Capture failed: ${msg}`;
 }
 
@@ -534,6 +308,9 @@ async function runShot({ mode, tabId }) {
     }),
   }).catch(() => {});
   report({ phase: 'starting', mode });
+  // Writing a very tall image can take longer than the browser lets an idle worker live.
+  const awake = setInterval(() => chrome.runtime.getPlatformInfo(), 15_000);
+  let failed = '';
   try {
     const tab = await chrome.tabs.get(tabId);
     const result = mode === 'visible' ? await shootVisible(tab)
@@ -562,10 +339,17 @@ async function runShot({ mode, tabId }) {
     });
   } catch (err) {
     console.error('Tucket Grab capture failed', err);
-    report({ phase: 'error', mode, message: friendlyError(err) });
+    failed = friendlyError(err);
+    report({ phase: 'error', mode, message: failed });
   } finally {
-    chrome.action.setBadgeText({ text: '', tabId }).catch(() => {});
-    chrome.action.setTitle({ tabId, title: 'Tucket Grab' }).catch(() => {});
+    clearInterval(awake);
+    // From a shortcut there may be no panel to say what went wrong, so the toolbar icon does.
+    chrome.action.setBadgeText({ text: failed ? '!' : '', tabId }).catch(() => {});
+    chrome.action.setTitle({ tabId, title: failed || 'Tucket Grab' }).catch(() => {});
+    if (failed) {
+      chrome.action.setBadgeBackgroundColor({ color: '#D93B3B', tabId }).catch(() => {});
+      setTimeout(() => chrome.action.setBadgeText({ text: '', tabId }).catch(() => {}), 8000);
+    }
     job = null;
   }
 }
@@ -600,131 +384,90 @@ async function shootFullPage(tab) {
   await inject(tabId, ['src/content/screenshot.js']);
   let info = await call(tabId, 'shot.prepare');
   const notes = [];
+  const STOPPED = 'Stopped early at your request, so the capture ends where it had reached.';
 
   try {
-    // 1. One quick pass down the page so lazy images and scroll-triggered content load.
-    const passSteps = Math.min(MAX_FRAMES, Math.ceil(info.totalH / info.stepH));
-    let loadedTo = info.totalH;
-    for (let i = 1; i < passSteps; i++) {
+    // 1. One quick trip down the page so lazy images and on-scroll content load. Pages that grow as
+    //    they're scrolled are followed, within reason.
+    const view = info.area.h;
+    const limit = Math.max(info.max * GROWTH, info.max + view * 3);
+    let end = info.max;
+    let loadedTo = Infinity;
+    for (let i = 1, y = view; y < end + view && i < MAX_FRAMES && info.max > 0; i++, y += view) {
       if (job.cancelled) return null;
       // Stopped while loading: capture down to where loading got to (Esc again stops that too).
-      if (job.stopped) { loadedTo = i * info.stepH; job.stopped = false; notes.push('Stopped early at your request, so the capture ends where it had reached.'); break; }
-      report({ phase: 'loading', mode: 'full', current: i, total: passSteps - 1 });
-      await call(tabId, 'shot.scrollTo', i * info.stepH);
+      if (job.stopped) { loadedTo = y; job.stopped = false; notes.push(STOPPED); break; }
+      report({ phase: 'loading', mode: 'full', current: i, total: Math.ceil(end / view) });
+      end = Math.min(limit, await call(tabId, 'shot.wake', Math.min(y, end)));
       await sleep(LAZY_STEP_MS);
     }
-    await call(tabId, 'shot.scrollTo', 0);
-    await sleep(passSteps > 1 ? 450 : 50);
-    info = await call(tabId, 'shot.measure');
+    if (info.max > 0) info = await call(tabId, 'shot.settled');
+    let max = Math.min(info.max, loadedTo);
+    const growTo = Math.min(Math.max(max * GROWTH, max + view * 3), loadedTo);
 
-    // 2. Screens overlap, and each one is compared with the one before: whatever didn't move
-    //    between them (a header the page reveals on scroll, a sticky rail that has stuck, a
-    //    chat or messaging bar, an app's sidebar and composer) is chrome and is left out; only the
-    //    band that actually scrolled is stitched in. That holds whatever the page's markup says.
-    let maxScroll = Math.max(0, Math.min(info.totalH, loadedTo) - info.stepH);
-    const estimate = 1 + Math.ceil(maxScroll / (info.stepH * OVERLAP));
-    let count = 0;
-    const screen = async (y, bottomOnly) => {
-      const actualY = await call(tabId, 'shot.scrollTo', y);
+    // 2. Screen by screen. The page script has already dealt with anything pinned, so each screen
+    //    is drawn exactly where it sits on the page, its foot left for the next one.
+    let frames = 0;
+    const screen = async (opts) => {
       await sleep(SETTLE_MS);
-      count++;
-      report({
-        phase: 'capturing', mode: 'full', current: Math.min(count, estimate), total: estimate,
-        secondsLeft: Math.ceil(((estimate - count + 1) * CAPTURE_GAP_MS) / 1000),
-      });
-      const shot = await captureTab(tabId, windowId, () => call(tabId, 'shot.hideFixed', { bottomOnly }));
-      return { bmp: await toBitmap(shot), y: actualY };
-    };
-
-    // The first screen keeps the page's top (its header belongs there) but not bottom bars.
-    const first = await screen(0, true);
-    const s = first.bmp.width / info.viewportW;
-    const view = info.mode === 'element'
-      ? { x: info.rect.x * s, y: info.rect.y * s, w: info.rect.w * s, h: info.rect.h * s }
-      : { x: 0, y: 0, w: Math.min(first.bmp.width, info.clientW * s), h: first.bmp.height };
-    view.to = view.y + view.h;
-
-    const stitcher = new Stitcher(first.bmp, info, maxScroll, view);
-    await stitcher.drawFirst(first.bmp);
-
-    // Each screen is drawn one step late, when both of its edges are known: its top from the
-    // screen before, its bottom from the screen after.
-    let prev = first;
-    let pending = null;          // { bmp, y, cols, top }
-    let lastTop = view.y;
-    let lastBottom = view.y + view.h;
-    const columns = new ColumnVote(view);
-    let measured = 0;
-    let frames = 1;
-    const draw = async (screenshot, bottom, cols) => {
-      const band = { ...(cols || { x: view.x, w: view.w }), y: screenshot.top, to: bottom };
-      band.h = band.to - band.y;
-      // If this screen's content starts below the seam (a bar appeared over it), step back and take
-      // one more screen lined up with the seam, rather than draw the bar or leave a gap.
-      const gap = band.y + Math.round(screenshot.y * s) - stitcher.drawnBottom;
-      if (gap > 2) {
-        const fill = await screen(Math.max(0, screenshot.y - gap / s), false);
-        frames++;
-        await stitcher.add(fill.bmp, fill.y, band);
-        fill.bmp.close();
-      }
-      await stitcher.add(screenshot.bmp, screenshot.y, band);
-    };
-
-    while (prev.y < maxScroll - 0.5) {
-      if (job.cancelled) return null;
-      if (job.stopped) {
-        if (!notes.some((n) => n.startsWith('Stopped early'))) notes.push('Stopped early at your request, so the capture ends where it had reached.');
-        maxScroll = prev.y;
-        break;
-      }
-      if (frames >= MAX_FRAMES) {
-        notes.push(`This page is very long, so the capture stops after ${MAX_FRAMES} screens.`);
-        maxScroll = prev.y;
-        break;
-      }
-      // Never below 35% of the window: nothing real pins more than two-thirds of it.
-      const step = Math.max(MIN_STEP_CSS, (view.h / s) * 0.35, ((lastBottom - lastTop) / s) * OVERLAP);
-      const cur = await screen(Math.min(maxScroll, prev.y + step), false);
       frames++;
-      if (cur.y <= prev.y + 0.5) {            // the page wouldn't scroll any further
-        cur.bmp.close();
-        maxScroll = prev.y;
+      const estimate = Math.max(frames, 1 + Math.ceil(max / (view * STEP)));
+      report({
+        phase: 'capturing', mode: 'full', current: frames, total: estimate,
+        secondsLeft: Math.ceil(((estimate - frames + 1) * CAPTURE_GAP_MS) / 1000),
+      });
+      let at = null;
+      const shot = await captureTab(tabId, windowId, async () => { at = await call(tabId, 'shot.ready', opts); });
+      return { bmp: await toBitmap(shot), ...at };
+    };
+
+    const first = await screen({ first: true });
+    const stitcher = new Stitcher(first.bmp, info);
+    max = Math.min(growTo, Math.max(max, first.max));
+    if (loadedTo === Infinity) max = Math.min(max, first.max);
+    // With a consent wall or pop-up up, the first screen goes in whole, so the wall isn't cut off.
+    await stitcher.drawFirst(first.bmp, max > 0.5 && !first.wall ? STEP : 1);
+    first.bmp.close();
+    if (max <= 0.5 && first.wall) notes.push('A pop-up is holding this page still, so only one screen could be captured. Close it and try again for the whole page.');
+
+    let y = 0;
+    const s = stitcher.scale;
+    while (max - y > 0.5) {
+      if (job.cancelled) return null;
+      const stop = job.stopped ? STOPPED
+        : frames >= MAX_FRAMES ? `This page is very long, so the capture stops after ${MAX_FRAMES} screens.` : '';
+      if (stop && !notes.includes(stop)) notes.push(stop);
+      // Aim where the last screen left off, on a whole device pixel so rows meet cleanly. Stopping
+      // early takes that one last screen to finish the image properly.
+      const target = Math.min(max, (stitcher.drawnBottom - stitcher.bandTop) / s);
+      await call(tabId, 'shot.goTo', target);
+      const cur = await screen({});
+      const stuck = cur.y <= y + 0.5;
+      max = Math.min(max === loadedTo ? max : growTo, cur.max);
+      const last = stop || stuck || max - cur.y <= 0.5;
+      await stitcher.add(cur.bmp, cur.y, last ? 1 : STEP);
+      cur.bmp.close();
+      y = cur.y;
+      if (last) {
+        if (!stop && !stuck && cur.max > max + 1 && loadedTo === Infinity) {
+          notes.push('This page keeps loading more as it scrolls, so the capture ends here.');
+        }
         break;
       }
-      // Sample at a quarter of the screen's pixels on Retina, half on 1× screens, so body text keeps
-      // its edges either way.
-      const pair = await measurePair(prev.bmp, cur.bmp, view, (cur.y - prev.y) * s, columns.cols, s >= 1.5 ? 4 : 2);
-      if (pair.suspect) { pair.top = lastTop; pair.bottom = lastBottom; }
-      columns.add(pair);
-      if (pair.cols) measured++;
-      if (globalThis.TG_DEBUG_BAND) {
-        const st = pair.colStates ? [...pair.colStates].filter((_, i) => i % 4 === 0).map((v) => (v > 0 ? 'm' : v < 0 ? 'P' : '.')).join('') : '-';
-        console.log('pair', frames, Math.round(cur.y), `top ${pair.top} bottom ${pair.bottom}`, st);
-      }
-      if (globalThis.TG_DEBUG_BAND) console.log('cols', JSON.stringify(columns.cols));
-      if (pending) {
-        await draw(pending, pair.bottom, columns.cols);
-        pending.bmp.close();
-      } else {
-        stitcher.trimFirst(pair.bottom);      // anything pinned at the first screen's foot gets written over
-      }
-      pending = { bmp: cur.bmp, y: cur.y, cols: pair.cols, top: pair.top };
-      lastTop = pair.top;
-      lastBottom = pair.bottom;
-      prev = cur;
     }
-    // The last screen has no screen after it: its content runs to the window's foot, where
-    // finish() picks up whatever is pinned there (a composer), once.
-    if (pending) await draw(pending, lastBottom, columns.cols);
+
+    // 3. An app's own frame: what sits under its panel, and the bar at the panel's foot, once.
+    if (info.mode === 'element') {
+      await sleep(CAPTURE_GAP_MS);
+      const foot = await screen({ foot: true });
+      await stitcher.addFoot(foot.bmp, foot.footTop);
+      foot.bmp.close();
+    }
 
     report({ phase: 'stitching', mode: 'full' });
-    const parts = await stitcher.finish(prev.bmp, prev.y, maxScroll);
-    if (prev !== first) prev.bmp.close();
-    first.bmp.close();
-    if (frames > 2 && !measured) notes.push('The scrolling area couldn’t be measured exactly, so part of the page may repeat.');
+    const parts = await stitcher.finish();
     if (parts.length > 1) notes.push(`The page is too tall for one image, so it’s split into ${parts.length} parts.`);
-    if (info.mode === 'element') notes.push('This app scrolls inside a panel. The panel is expanded in full; the sidebar and bars around it come from the first screen.');
+    if (info.mode === 'element' && max > 0) notes.push('This app scrolls inside a panel. The panel is expanded in full; the sidebar and bars around it come from the first screen.');
     return { parts, notes };
   } finally {
     await call(tabId, 'shot.restore').catch(() => {});
@@ -734,68 +477,71 @@ async function shootFullPage(tab) {
 // Draws screens onto one or more canvases as they arrive, so memory holds at most a couple of
 // canvases, never every screen at once. Canvas row = screen row + that screen's scroll offset.
 //
-// The first screen goes down whole. Every later screen contributes only its moving band, and only
-// the rows below what's already drawn, so overlap is never doubled. Columns beside the band (an
-// app's sidebar, a sticky rail that has stuck) are filled with that column's own background colour
-// rather than copied, so nothing pinned is ever repeated down the image. The last screen's rows
-// below its band (the page's foot, or an app's composer) finish the image once.
+// `area` is the part of the window that scrolls: all of it on most web pages, the panel in an app.
+// The first screen goes down whole; later ones add only that part, below what's already drawn. A
+// sidebar beside it carries on in its own background colour rather than being repeated.
 class Stitcher {
-  constructor(first, info, maxScroll, view) {
-    this.scale = first.width / info.viewportW;
-    this.w = info.mode === 'element' ? first.width : Math.round(view.w); // window: drop the scrollbar
+  constructor(first, info) {
+    const s = this.scale = first.width / info.viewportW;
+    const { x, y, w, h } = info.area;
+    // A page's own width, without the window's scrollbar; an app keeps its whole window.
+    this.w = info.mode === 'element' ? first.width : Math.min(first.width, Math.round(info.clientW * s));
     this.viewH = first.height;
-    this.setTotal(maxScroll);
+    const left = Math.round(x * s);
+    this.band = { x: left, w: Math.min(this.w - left, Math.round(w * s)) };
+    this.bandTop = Math.round(y * s);
+    this.bandBottom = Math.min(first.height, Math.round((y + h) * s));
     this.chunkH = Math.max(1, Math.min(MAX_CHUNK_HEIGHT, Math.floor(MAX_CHUNK_AREA / this.w)));
     this.open = [];   // { index, start, canvas, ctx }
     this.parts = [];
     this.drawnBottom = 0;
+    this.off = 0;
   }
 
-  setTotal(maxScroll) {
-    this.total = this.viewH + Math.round(maxScroll * this.scale);
-  }
-
-  chunk(index) {
+  // A canvas at least `rows` tall, growing as the page does.
+  chunk(index, rows) {
     let c = this.open.find((o) => o.index === index);
-    if (!c) {
-      const start = index * this.chunkH;
-      const canvas = new OffscreenCanvas(this.w, Math.max(1, Math.min(this.chunkH, this.total - start)));
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#fff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      c = { index, start, canvas, ctx };
+    if (c && c.canvas.height >= rows) return c;
+    const height = Math.min(this.chunkH, Math.max(rows, Math.ceil(rows * 1.5), this.viewH * 4));
+    const canvas = new OffscreenCanvas(this.w, height);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('This page is too large for the browser to draw.');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, this.w, height);
+    if (c) {
+      ctx.drawImage(c.canvas, 0, 0);
+      c.canvas.width = c.canvas.height = 0;       // give the memory back now, not at the next GC
+      Object.assign(c, { canvas, ctx });
+    } else {
+      c = { index, start: index * this.chunkH, canvas, ctx };
       this.open.push(c);
     }
     return c;
   }
 
+  eachChunk(from, to, draw) {
+    for (let k = Math.floor(from / this.chunkH); k * this.chunkH < to; k++) {
+      const start = k * this.chunkH;
+      const a = Math.max(from, start);
+      const b = Math.min(to, start + this.chunkH);
+      if (b > a) draw(this.chunk(k, b - start), a, b);
+    }
+  }
+
   // Draw rows [from, to) of the canvas from `bmp`, whose row r lands on canvas row r + off.
   paint(bmp, off, from, to, x = 0, w = this.w) {
-    for (let k = Math.floor(from / this.chunkH); k * this.chunkH < to; k++) {
-      const c = this.chunk(k);
-      const a = Math.max(from, c.start);
-      const b = Math.min(to, c.start + c.canvas.height);
-      if (b <= a) continue;
-      c.ctx.drawImage(bmp, x, a - off, w, b - a, x, a - c.start, w, b - a);
-    }
+    if (w > 0) this.eachChunk(from, to, (c, a, b) => c.ctx.drawImage(bmp, x, a - off, w, b - a, x, a - c.start, w, b - a));
   }
 
   fill(colour, from, to, x, w) {
-    for (let k = Math.floor(from / this.chunkH); k * this.chunkH < to; k++) {
-      const c = this.chunk(k);
-      const a = Math.max(from, c.start);
-      const b = Math.min(to, c.start + c.canvas.height);
-      if (b <= a) continue;
-      c.ctx.fillStyle = colour;
-      c.ctx.fillRect(x, a - c.start, w, b - a);
-    }
+    if (w > 0) this.eachChunk(from, to, (c, a, b) => { c.ctx.fillStyle = colour; c.ctx.fillRect(x, a - c.start, w, b - a); });
   }
 
-  // The commonest colour down a strip of a screen: a sidebar's or a page's background.
-  columnColour(bmp, x, width, top, bottom) {
+  // The commonest colour down a strip of a screen: a sidebar's background.
+  columnColour(bmp, x, width) {
     const probe = new OffscreenCanvas(1, 64);
     const ctx = probe.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(bmp, x + Math.floor(width / 2), top, 1, Math.max(1, bottom - top), 0, 0, 1, 64);
+    ctx.drawImage(bmp, x + Math.floor(width / 2), this.bandTop, 1, Math.max(1, this.bandBottom - this.bandTop), 0, 0, 1, 64);
     const data = ctx.getImageData(0, 0, 1, 64).data;
     const counts = new Map();
     let best = '#ffffff';
@@ -809,66 +555,70 @@ class Stitcher {
     return best;
   }
 
-  async drawFirst(bmp) {
-    const to = Math.min(bmp.height, this.total);
-    this.paint(bmp, 0, 0, to);
-    this.drawnBottom = to;
-    await this.flush(false);
+  // share: how much of the panel's height this screen gives (all of it when it's the last).
+  async drawFirst(bmp, share) {
+    this.paint(bmp, 0, 0, this.bandBottom);
+    const { x, w } = this.band;
+    this.left = x > 0 ? this.columnColour(bmp, 0, x) : null;
+    this.right = x + w < this.w ? this.columnColour(bmp, x + w, this.w - x - w) : null;
+    this.sidesTo = this.bandBottom;
+    this.drawnBottom = Math.round(this.bandTop + (this.bandBottom - this.bandTop) * share);
   }
 
-  // Rows of the first screen below the moving band hold whatever was pinned to the window's foot;
-  // later screens are allowed to write over them.
-  trimFirst(bottomRow) {
-    const bottom = Math.round(bottomRow);
-    if (bottom < this.drawnBottom && this.open.some((c) => c.start <= bottom)) this.drawnBottom = bottom;
-  }
-
-  async add(bmp, cssY, band) {
+  async add(bmp, cssY, share) {
     const off = Math.round(cssY * this.scale);
-    const bandTop = Math.round(band.y);
-    const bandBottom = Math.round(band.y + band.h);
-    // Normally the band starts above what's drawn (the screens overlap). If a newly pinned bar made
-    // it start lower, draw from the seam anyway: a sliver of bar beats a white gap. Draw down to the
-    // last row that moved; quiet rows below it are left for the next screen, which sees them move.
     const from = this.drawnBottom;
-    const to = Math.min(Math.round(band.to ?? band.y + band.h) + off, this.total);
-    if (to <= from || from - off >= bmp.height) return;
-    const x = Math.max(0, Math.round(band.x));
-    const w = Math.min(this.w - x, Math.round(band.w));
-    this.paint(bmp, off, from, to, x, w);
-    if (x > 0) this.fill(this.columnColour(bmp, 0, x, bandTop, bandBottom), from, to, 0, x);
-    if (x + w < this.w) this.fill(this.columnColour(bmp, x + w, this.w - x - w, bandTop, bandBottom), from, to, x + w, this.w - x - w);
+    const to = off + Math.round(this.bandTop + (this.bandBottom - this.bandTop) * share);
+    this.off = Math.max(this.off, off);
+    if (to <= from) return;
+    const { x, w } = this.band;
+    // Only rows this screen really has; a page that jumped leaves its own colour, not a stretched row.
+    this.paint(bmp, off, Math.max(from, off + this.bandTop), to, x, w);
+    const side = Math.max(from, this.sidesTo);
+    if (to > side) {
+      if (this.left) this.fill(this.left, side, to, 0, x);
+      if (this.right) this.fill(this.right, side, to, x + w, this.w - x - w);
+      this.sidesTo = to;
+    }
     this.drawnBottom = to;
     await this.flush(false);
   }
 
-  // Whatever is left below the last screen's moving rows (the page's foot, an app's composer)
-  // comes from the last screen, once.
-  async finish(last, lastY, maxScroll) {
-    // The page stopped short of what was measured: the image ends where the last screen ends.
-    this.setTotal(Math.min(maxScroll, lastY));
-    const off = Math.round(lastY * this.scale);
-    if (this.drawnBottom < this.total) this.paint(last, off, this.drawnBottom, this.total);
-    this.drawnBottom = this.total;
+  // The foot of an app's window: its composer over the panel's last rows, then everything under the
+  // panel across the full width.
+  async addFoot(bmp, footTop) {
+    if (footTop != null) {
+      const row = Math.max(this.bandTop, Math.floor(footTop * this.scale));
+      this.paint(bmp, this.off, this.off + row, this.off + this.bandBottom, this.band.x, this.band.w);
+    }
+    if (this.bandBottom < bmp.height) {
+      this.paint(bmp, this.off, this.off + this.bandBottom, this.off + bmp.height);
+      this.drawnBottom = this.off + bmp.height;
+    }
+  }
+
+  async finish() {
     await this.flush(true);
     return this.parts;
   }
 
+  // Finished canvases become PNGs. The app foot may still draw over the last screen's rows, so a
+  // canvas is only finished once it's a whole window behind.
   async flush(all) {
     this.open.sort((a, b) => a.index - b.index);
-    while (this.open.length && (all || this.open[0].start + this.open[0].canvas.height <= this.drawnBottom)) {
+    while (this.open.length && (all || this.open[0].start + this.chunkH <= this.drawnBottom - this.viewH)) {
       const c = this.open.shift();
-      let canvas = c.canvas;
-      const used = Math.min(canvas.height, this.total - c.start, this.drawnBottom - c.start);
+      const used = Math.min(this.chunkH, this.drawnBottom - c.start);
       if (used <= 0) continue;
+      let { canvas } = c;
       if (used < canvas.height) {
-        // The page came up shorter than measured: trim the blank tail.
-        const trimmed = new OffscreenCanvas(canvas.width, used);
-        trimmed.getContext('2d').drawImage(canvas, 0, 0);
-        canvas = trimmed;
+        canvas = new OffscreenCanvas(this.w, used);
+        canvas.getContext('2d').drawImage(c.canvas, 0, 0);
+        c.canvas.width = c.canvas.height = 0;
       }
       const blob = await canvas.convertToBlob({ type: 'image/png' });
-      this.parts.push({ blob, width: canvas.width, height: canvas.height });
+      this.parts.push({ blob, width: this.w, height: used });
+      canvas.width = canvas.height = 0;
     }
   }
 }

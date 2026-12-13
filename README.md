@@ -17,7 +17,9 @@ Click the toolbar icon (or press ⌥⇧G) and a glass panel opens over the page,
 
 ## How it reaches Tucket
 
-With Tucket 1.3.9 or newer, captures go straight to it over Chrome native messaging (protocol in `docs/TUCKET_1.3.9_PRD.md`), and Tucket's on-device OCR and background removal unlock on the screenshot result page.
+With Tucket 1.3.9 or newer, captures go straight to it over Chrome native messaging (protocol in `docs/TUCKET_1.3.9_PRD.md`), and Tucket's background removal unlocks on the screenshot result page.
+
+**Extract text** is free for everyone. Without Tucket (or for pages too tall for Tucket's reader) it uses a bundled copy of the Tesseract engine, entirely on the computer: see `src/vendor/tesseract/README.md`. Chrome gives extensions no way to use the Mac's own text reader, which is why the engine is bundled.
 Without it, captures go to the clipboard. Any Tucket version polls it every 250ms and files each one: a colour literal becomes a named **Colour** clip, SVG markup an **Icon** or **SVG** clip, a PNG an **Image** clip.
 
 ## Permissions

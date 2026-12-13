@@ -52,7 +52,7 @@ them out side by side.
 ## C. Extension pages
 
 11. **Screenshot result** (opens in a new tab)
-    - Sticky top bar: mark, page title, "Full page · URL", *Copy text*, *Remove background*,
+    - Sticky top bar: mark, page title, "Full page · URL", *Extract text*, *Remove background*,
       the PNG / JPEG / WebP / PDF picker, *Send to Tucket*, *Save*
     - Notes ("split into 3 parts", "the panel is expanded; the sidebar and bars come from the
       first screen", "stops after 60 screens")

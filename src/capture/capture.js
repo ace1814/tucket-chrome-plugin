@@ -1,6 +1,7 @@
 import { getCapture, putCapture } from '../lib/idb.js';
 import { buildPdf, pageSize } from '../lib/pdf.js';
 import * as tucket from '../lib/tucket.js';
+import { readText } from '../lib/ocr.js';
 import { Markup, burnIn, COLOURS } from './markup.js';
 
 const FORMATS = {
@@ -9,6 +10,10 @@ const FORMATS = {
   webp: { type: 'image/webp', ext: 'webp', label: 'WebP', quality: 0.92 },
   pdf: { type: 'application/pdf', ext: 'pdf', label: 'PDF' },
 };
+const WEBP_MAX_HEIGHT = 16383;                  // the format's own limit
+const TUCKET_MAX_BYTES = 24 * 1024 * 1024;      // Tucket refuses pictures over 25 MB
+const TUCKET_READS_UP_TO = 3600;                // Tucket shrinks taller pictures until they're unreadable
+
 let format = 'png';
 const FORMAT_KEY = 'saveFormat';
 
@@ -35,26 +40,35 @@ function button(label, className, onclick) {
   return Object.assign(document.createElement('button'), { type: 'button', className, textContent: label, onclick });
 }
 
-// Re-encode the stored PNG. JPEG has no transparency, so it gets a white page under it.
-async function encode(blob, key) {
-  const { type, quality } = FORMATS[key];
-  if (type === 'image/png') return blob;
+// Re-encode the stored PNG. JPEG has no transparency, so it gets a white page under it. Returns a
+// list, because WebP can't be as tall as a long page: that one comes out as several pictures.
+async function encode(blob, key, quality = FORMATS[key].quality) {
+  const { type } = FORMATS[key];
+  if (type === 'image/png') return [blob];
   const bmp = await createImageBitmap(blob);
-  const canvas = new OffscreenCanvas(bmp.width, bmp.height);
-  const ctx = canvas.getContext('2d');
-  if (type === 'image/jpeg') {
-    ctx.fillStyle = '#fff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const count = type === 'image/webp' ? Math.ceil(bmp.height / WEBP_MAX_HEIGHT) : 1;
+  const each = Math.ceil(bmp.height / count);
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const h = Math.min(each, bmp.height - i * each);
+    const canvas = new OffscreenCanvas(bmp.width, h);
+    const ctx = canvas.getContext('2d');
+    if (type === 'image/jpeg') {
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    ctx.drawImage(bmp, 0, i * each, bmp.width, h, 0, 0, bmp.width, h);
+    out.push(await canvas.convertToBlob({ type, quality }));
   }
-  ctx.drawImage(bmp, 0, 0);
   bmp.close();
-  return canvas.convertToBlob({ type, quality });
+  return out;
 }
 
 async function toPdf(parts, dpr) {
   const pages = [];
   for (const part of parts) {
-    const jpeg = new Uint8Array(await (await encode(await finalBlob(part), 'jpeg')).arrayBuffer());
+    const [picture] = await encode(await finalBlob(part), 'jpeg');
+    const jpeg = new Uint8Array(await picture.arrayBuffer());
     pages.push({ jpeg, width: part.width, height: part.height, ...pageSize(part.width, part.height, dpr) });
   }
   return buildPdf(pages);
@@ -69,8 +83,13 @@ async function saveParts(capture, parts, indexOffset = 0) {
       return;
     }
     for (let i = 0; i < parts.length; i++) {
-      download(fileName(capture, indexOffset + i, total), await encode(await finalBlob(parts[i]), format));
-      if (i < parts.length - 1) await new Promise((r) => setTimeout(r, 300));
+      const files = await encode(await finalBlob(parts[i]), format);
+      for (let k = 0; k < files.length; k++) {
+        const name = fileName(capture, indexOffset + i, total);
+        download(files.length > 1 ? name.replace(/(\.\w+)$/, ` ${k + 1} of ${files.length}$1`) : name, files[k]);
+        if (i < parts.length - 1 || k < files.length - 1) await new Promise((r) => setTimeout(r, 300));
+      }
+      if (files.length > 1) toast(`WebP can’t be this tall, so it’s saved as ${files.length} pictures`);
     }
   } catch (err) {
     toast(`Couldn’t save as ${FORMATS[format].label}`);
@@ -146,7 +165,7 @@ function setUpMarkup() {
 
 // ---------- Tucket ----------
 // Everything Tucket does here goes over the native bridge straight from this page: auto-sync,
-// Extract text (op "ocr") and Remove background. Results come back and are shown in Grab.
+// Remove background, and reading text when it's there to do it. Results are shown in Grab.
 
 let capture = null;
 let bridge = { state: 'checking' };
@@ -163,6 +182,16 @@ function blobToBase64(blob) {
     fr.onerror = () => reject(fr.error);
     fr.readAsDataURL(blob);
   });
+}
+
+// The picture for Tucket: the PNG as it is, or a JPEG when a long page is over its size limit.
+async function forTucket(part) {
+  let blob = await finalBlob(part);
+  for (const quality of [0.92, 0.8, 0.65]) {
+    if (blob.size <= TUCKET_MAX_BYTES) break;
+    [blob] = await encode(await finalBlob(part), 'jpeg', quality);
+  }
+  return blobToBase64(blob);
 }
 
 // The bridge's error codes (and Chrome's), in words.
@@ -231,7 +260,7 @@ async function autoSync({ force = false } = {}) {
   setSync('syncing');
   try {
     for (const part of capture.parts) {
-      const data = await blobToBase64(await finalBlob(part));
+      const data = await forTucket(part);
       await withRetries(() => tucket.request('ingest', { kind: 'image', data, ...pageMeta() }), () => setSync('waiting'));
       setSync('syncing');
     }
@@ -260,7 +289,6 @@ async function onSyncClick() {
 // ---------- the Tucket pop-up ----------
 
 const UPSELL = {
-  ocr: { title: 'Sorry, reading text is a Tucket thing', quip: 'Grab can see the words. Tucket can actually read them.', badge: 'Aa' },
   cutout: { title: 'Sorry, the scissors are in Tucket', quip: 'Grab takes the picture. Tucket cuts out the good bit.', badge: '✂︎' },
   sync: { title: 'Sorry, there’s no Tucket to save to', quip: 'Grab takes it. Tucket keeps it, with the page it came from.', badge: '↻' },
 };
@@ -289,44 +317,65 @@ function upsell(kind) {
 // ---------- Extract text and Remove background ----------
 
 const TOOLS = {
-  ocr: { op: 'ocr', busy: 'Reading…' },
-  cutout: { op: 'removeBackground', busy: 'Cutting out…' },
+  ocr: { busy: 'Reading…' },
+  cutout: { busy: 'Cutting out…' },
 };
+
+// Marks are burned in first, so text under a blur is never read (or saved).
+//
+// Tucket reads best (Apple's own reader), but it shrinks tall pictures too far to make out. Those,
+// and everyone without Tucket, use the reader built into Grab. Reading text is free either way.
+async function extractText(label) {
+  const pictures = await Promise.all(capture.parts.map(finalBlob));
+  const fits = capture.parts.every((p) => Math.max(p.width, p.height) <= TUCKET_READS_UP_TO);
+  if (bridge.state === 'connected' && bridge.features?.includes('ocr') && fits) {
+    try {
+      const texts = [];
+      for (const picture of pictures) {
+        const { text } = await tucket.request('ocr', { image: await blobToBase64(picture), ...pageMeta() });
+        if (text?.trim()) texts.push(text.trim());
+      }
+      if (texts.length) return { text: texts.join('\n\n'), by: 'tucket' };
+    } catch (err) {
+      console.warn('Tucket couldn’t read this one, so Grab will', err);
+    }
+  }
+  const texts = [];
+  for (const [i, picture] of pictures.entries()) {
+    const text = await readText(picture, (done) => { label.textContent = `Reading ${Math.round(((i + done) / pictures.length) * 100)}%`; });
+    if (text) texts.push(text);
+  }
+  return { text: texts.join('\n\n'), by: 'grab' };
+}
 
 async function runTool(kind, btn) {
   if (bridge.state === 'checking') bridge = await tucket.status();
-  if (bridge.state === 'missing') { upsell(kind); return; }
-  const { op, busy } = TOOLS[kind];
-  if (bridge.state === 'connected' && !bridge.features?.includes(op)) {
-    toast('Update Tucket to 1.3.9 for this');
-    return;
+  if (kind === 'cutout') {
+    if (bridge.state === 'missing') { upsell(kind); return; }
+    if (bridge.state === 'connected' && !bridge.features?.includes('removeBackground')) {
+      toast('Update Tucket for this');
+      return;
+    }
   }
   const label = btn.querySelector('span');
   const idle = label.textContent;
   const all = document.querySelectorAll('[data-tool]');
   for (const b of all) b.disabled = true;
   btn.classList.add('busy');
-  label.textContent = busy;
+  label.textContent = TOOLS[kind].busy;
   try {
     if (kind === 'ocr') {
-      // Marks are burned in first, so text under a blur is never read (or saved).
-      const texts = [];
-      for (const part of capture.parts) {
-        const image = await blobToBase64(await finalBlob(part));
-        const res = await withRetries(() => tucket.request('ocr', { image, ...pageMeta() }));
-        if (res.text?.trim()) texts.push(res.text.trim());
-      }
-      showText(texts.join('\n\n'));
+      showText(await extractText(label));
     } else {
-      const part = capture.parts[0];
-      const image = await blobToBase64(await finalBlob(part));
+      const image = await forTucket(capture.parts[0]);
       const res = await withRetries(() => tucket.request('removeBackground', { image, ...pageMeta() }));
       const blob = await (await fetch(`data:image/png;base64,${res.image}`)).blob();
       showCutout(blob);
+      bridge = { ...bridge, state: 'connected' };
     }
-    bridge = { ...bridge, state: 'connected' };
   } catch (err) {
-    if (tucket.isMissing(err?.message)) { bridge = { state: 'missing' }; upsell(kind); }
+    if (kind === 'ocr') toast('Couldn’t read this one. Try a selected area.');
+    else if (tucket.isMissing(err?.message)) { bridge = { state: 'missing' }; upsell(kind); }
     else toast(explain(err));
     console.error(err);
   } finally {
@@ -346,13 +395,13 @@ function resultSheet(title, meta, actions) {
   if (!sheet.open) sheet.showModal();
 }
 
-function showText(text) {
+function showText({ text, by }) {
   const words = text ? text.split(/\s+/).filter(Boolean).length : 0;
   if (!words) {
-    resultSheet('No text found', 'Tucket looked, but there’s no readable text in this one.', [button('Close', 'sheet-btn primary', () => $('#result').close())]);
+    resultSheet('No text found', 'There’s no readable text in this one.', [button('Close', 'sheet-btn primary', () => $('#result').close())]);
     return;
   }
-  resultSheet('Text from this screenshot', `${words} word${words === 1 ? '' : 's'} · Saved in Tucket too, so you can search for it later`, [
+  resultSheet('Text from this screenshot', `${words} word${words === 1 ? '' : 's'} · ${by === 'tucket' ? 'Saved in Tucket too, so you can search for it later' : 'Read on this computer, nothing uploaded'}`, [
     button('Copy text', 'sheet-btn primary', async () => {
       try { await TGSend.text(text); toast('Text copied'); } catch { toast('Couldn’t copy — click the page and try again'); }
     }),

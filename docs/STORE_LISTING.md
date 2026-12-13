@@ -27,6 +27,7 @@ FULL-PAGE SCREENSHOTS
 • Sticky headers and chat bubbles appear once, not on every screen
 • Lazy-loaded images are loaded first
 • Sharp on Retina displays
+• Extract text: copy the words out of any screenshot, free and on your computer
 
 SVGS
 • Point at any icon or illustration and click to grab it
@@ -45,11 +46,11 @@ Tucket is a private clipboard manager for designers. Everything you grab lands i
 - **scripting**: Injects the extension's own bundled scripts into the active tab when the user asks. They read colours, fonts and SVGs, show the element inspector and region selector, and scroll the page for full-page screenshots.
 - **storage**: Saves local preferences and caches: the colour format, colours picked with the eyedropper, the panel's position per site, and font lookups. Nothing is synced.
 - **clipboardWrite**: Copies what the user captures (a colour value, a font description, SVG markup or a screenshot) to the clipboard when they click Send or Copy.
-- **nativeMessaging**: Hands captures to the Tucket app on the user's Mac, when it's installed, and runs its on-device text recognition and background removal. Nothing leaves the computer.
+- **nativeMessaging**: Hands captures to the Tucket app on the user's Mac, when it's installed, and runs its on-device background removal and text recognition. Nothing leaves the computer. Optional: everything else, including Extract text, works without it.
 
 **Single purpose**: Capture design assets (colours, fonts, SVGs and screenshots) from the current web page.
 
-**Remote code**: None. All code is bundled.
+**Remote code**: None. All code is bundled, including the text reader (Tesseract compiled to WebAssembly, which is why the manifest allows `wasm-unsafe-eval`).
 
 **Data usage**: The extension collects no user data. The Font tab sends font family names (never page addresses) to api.fontsource.org to check whether a font is free. Tick nothing on the data-collection form, and describe the font lookup in the privacy practices field.
 

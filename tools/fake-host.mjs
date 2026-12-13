@@ -29,9 +29,10 @@ function reply(id, result) {
   for (let i = 0; i < total; i++) write({ id, chunk: json.slice(i * CHUNK, (i + 1) * CHUNK), index: i, total });
 }
 
-// PNG width and height from the IHDR chunk; JPEG isn't sent by Grab.
+// PNG width and height from the IHDR chunk. Pages over 25 MB come as JPEG; only their size matters.
 function pngSize(b64) {
   const b = Buffer.from(b64, 'base64');
+  if (b[0] === 0xff && b[1] === 0xd8) return { type: 'jpeg', bytes: b.length };
   if (b.length < 24 || b.readUInt32BE(0) !== 0x89504e47) return null;
   return { width: b.readUInt32BE(16), height: b.readUInt32BE(20), bytes: b.length };
 }

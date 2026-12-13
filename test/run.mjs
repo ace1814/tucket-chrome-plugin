@@ -97,6 +97,8 @@ const browser = await puppeteer.launch({
   defaultViewport: null,
   ignoreDefaultArgs: ['--disable-extensions'],
   args: [`--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`, '--window-size=1280,860', `--force-device-scale-factor=${DPR}`,
+    // Keep drawing while the Mac's display is asleep; otherwise every capture waits for it to wake.
+    '--disable-gpu-vsync', '--disable-frame-rate-limit', '--disable-backgrounding-occluded-windows',
     `--host-resolver-rules=MAP *halo.audio 127.0.0.1:${server.address().port}`,
     // halo.audio is served over plain http from this machine: no https upgrade, no loopback block.
     '--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults,BlockInsecurePrivateNetworkRequests,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,HttpsFirstModeV2ForTypicallySecureUsers'],
@@ -544,6 +546,42 @@ if (want('shots')) {
     await page.close();
   }
 
+  console.log('\nFull-page screenshot — ledger.html (every row numbered; sidebars, snapping, shadow header, consent wall, late section)');
+  {
+    const { page, tabId } = await openFixture('ledger.html');
+    await worker.evaluate(async (id) => globalThis.tucketGrab.runCommand('shot-full', await chrome.tabs.get(id)), tabId);
+    const capture = await waitForCapture();
+    const parts = await readParts(capture, 'shot-ledger', (ctx, w, h) => {
+      const at = (x, y) => [...ctx.getImageData(x, y, 1, 1).data.slice(0, 3)];
+      const row = (x, y) => { const [r, g, b] = at(x, y); return Math.abs(b - 90) < 6 ? Math.round((r - 40) / 16) + 12 * Math.round((g - 40) / 16) : -1; };
+      const bands = (x, rgb) => { let n = 0, on = false; for (let y = 0; y < h; y++) { const hit = at(x, y).every((v, i) => Math.abs(v - rgb[i]) < 10); if (hit && !on) n++; on = hit; } return n; };
+      const rowH = Math.round(h / 120);
+      const wrong = [];
+      let words = 0;
+      for (let n = 0; n < 120; n++) {
+        const y0 = n * rowH;
+        // Top, middle and foot of each row, on both edges of the page.
+        for (const dy of [3, rowH / 2, rowH - 4]) for (const x of [20, w - 20]) if (row(x, Math.round(y0 + dy)) !== n) wrong.push(`${n}@${x < 50 ? 'left' : 'right'}`);
+        const d = ctx.getImageData(Math.round(w * 0.45), y0 + Math.round(rowH * 0.25), 120, Math.round(rowH / 2)).data;
+        let lit = false;
+        for (let i = 0; i < d.length; i += 4) if (d[i] > 110) { lit = true; break; }
+        if (lit) words++;
+      }
+      return { wrong: [...new Set(wrong)].slice(0, 8), words, side: bands(Math.round(w * (120 / (w / 2)) / 2) * 2, [255, 0, 200]), header: bands(Math.round(w * 0.7), [0, 229, 255]), wall: bands(Math.round(w / 2) - 260, [255, 214, 10]) };
+    });
+    check(parts.length === 1 && Math.abs(parts[0].height - 6000 * DPR) <= DPR * 2, 'the late section is in, at full height', `${parts.map((p) => p.height).join('+')} vs ${6000 * DPR}`);
+    const p = parts[0].probed;
+    check(p.wrong.length === 0, 'all 120 rows are there, in order, edge to edge', p.wrong.join(' '));
+    check(p.words >= 118, 'text that fades in on scroll is caught fully visible', `${p.words}/120`);
+    check(p.side === 1, 'the sticky sidebar appears once', `${p.side}`);
+    check(p.header === 1, 'the header in a shadow root appears once', `${p.header}`);
+    check(p.wall <= 1, 'the consent wall appears at most once', `${p.wall}`);
+    const back = await page.evaluate(() => ({ side: getComputedStyle(document.querySelector('.side')).position, sheets: document.adoptedStyleSheets.length, wall: getComputedStyle(document.querySelector('.wall')).visibility }));
+    check(back.side === 'sticky' && back.sheets === 0 && back.wall === 'visible', 'the page is put back exactly', JSON.stringify(back));
+    await capture.close();
+    await page.close();
+  }
+
   console.log('\nStop part way — long.html (36,000px), Esc during the capture');
   {
     const { page, tabId } = await openFixture('long.html');
@@ -681,11 +719,14 @@ if (want('shots')) {
       }
       let blank = 0;
       for (let y = 0; y < h; y++) { const p = at(1200, y); if (p[0] > 250 && p[1] > 250 && p[2] > 250) blank++; }
-      return { bands, rows, composerBands, blank, railMid: at(120, Math.round(h * 0.7)) };
+      // The rail is 300px wide and lies 40px over the scrolling panel: its edge must run straight.
+      const edge = [0.2, 0.5, 0.8].map((f) => at(590, Math.round(h * f)));
+      return { bands, rows, composerBands, blank, edge, railMid: at(120, Math.round(h * 0.7)) };
     });
     const probe = parts[0].probed;
     check(probe.bands === 1, 'the sidebar appears once, not on every screen', `${probe.bands} bands, ${probe.rows} rows`);
     check(probe.composerBands <= 1, 'the composer appears once', `${probe.composerBands} bands`);
+    check(probe.edge.every((c) => Math.abs(c[0] - 30) < 4 && Math.abs(c[2] - 32) < 4), 'a sidebar lying over the panel keeps its edge all the way down', probe.edge.map((c) => c.join(',')).join(' '));
     check(Math.abs(probe.railMid[0] - 30) < 6 && Math.abs(probe.railMid[1] - 31) < 6, 'the rail keeps its own background below the first screen', probe.railMid.join(','));
     check(probe.blank === 0, 'no blank strip anywhere in the image', `${probe.blank} rows`);
     await capture.close();
@@ -701,12 +742,12 @@ if (want('shots')) {
     const capture = await waitForCapture();
     const parts = await readParts(capture, 'shot-docs', (ctx, w, h) => {
       let tocRows = 0;
-      for (let y = 0; y < h; y++) { const d = ctx.getImageData(360, y, 1, 1).data; if (Math.abs(d[0] - 253) < 6 && Math.abs(d[1] - 230) < 6 && Math.abs(d[2] - 138) < 8) tocRows++; }
+      for (let y = 0; y < h; y++) { const d = ctx.getImageData(700, y, 1, 1).data; if (Math.abs(d[0] - 253) < 6 && Math.abs(d[1] - 230) < 6 && Math.abs(d[2] - 138) < 8) tocRows++; }
       return { tocRows };
     });
     check(Math.abs(parts[0].height - layout.h * DPR) <= DPR * 2, 'captured the whole scrolling panel', `${parts[0].height} vs ${layout.h * DPR}`);
     check(parts[0].width === layout.vw * DPR, 'kept the sidebar beside it', `${parts[0].width} vs ${layout.vw * DPR}`);
-    check(parts[0].probed.tocRows < 60 * DPR, 'sticky table of contents appears once', `${parts[0].probed.tocRows} rows`);
+    check(parts[0].probed.tocRows > 20 && parts[0].probed.tocRows < 60 * DPR, 'sticky table of contents appears once', `${parts[0].probed.tocRows} rows`);
     await capture.close();
     await page.close();
   }
@@ -963,7 +1004,18 @@ if (want('tucket')) {
     check(/inset/.test(looks.shadow), 'tool buttons have a visible outline on the bar', looks.shadow.slice(0, 40));
     check(await capture.$eval('#save-main', (b) => b.textContent) === 'Save as PNG', 'one “Save as PNG ▾” control instead of Save plus a format row');
     check(!(await capture.$('#send-first')), 'no “Send to Tucket” button');
-    for (const [tool, title] of [['ocr', /reading text/], ['cutout', /scissors/]]) {
+    // Reading text is free and works without Tucket, on this computer.
+    const asked = [];
+    capture.on('request', (r) => { if (/^https?:/.test(r.url())) asked.push(r.url()); });
+    await capture.click('[data-tool="ocr"]');
+    await capture.waitForSelector('#result[open] #result-text:not([hidden])', { timeout: 60000 });
+    const own = await capture.evaluate(() => ({ text: document.querySelector('#result-text').value, meta: document.querySelector('#result-meta').textContent, upsell: document.querySelector('#upsell').open }));
+    check(/fixed header/.test(own.text) && /Sticky sub-nav/.test(own.text) && /Screen 1/.test(own.text), 'Extract text works without Tucket', JSON.stringify(own.text.slice(0, 90)));
+    check(!own.upsell && /on this computer/.test(own.meta), 'with no pitch, and says it stayed here', own.meta);
+    check(asked.length === 0, 'and makes no network request', asked.join(' '));
+    await capture.screenshot({ path: path.join(OUT, 'screen-capture-ocr-free.png') });
+    await capture.click('#result-close');
+    for (const [tool, title] of [['cutout', /scissors/]]) {
       await capture.click(`[data-tool="${tool}"]`);
       await capture.waitForSelector('#upsell[open]');
       const u = await capture.evaluate(() => ({
@@ -1033,6 +1085,57 @@ if (want('tucket')) {
     await capture.reload();
     await capture.waitForSelector('#sync[data-state="synced"]', { timeout: 15000 });
     check((await hostLog()).filter((e) => e.op === 'ingest').length === 2, 'reopening the result page doesn’t save it again');
+    await capture.close();
+    await page.close();
+  }
+
+  console.log('\nLong pages — reading them, WebP, and Tucket’s size limit');
+  {
+    await installHost('ok');
+    await fs.rm(path.join(HOST_DIR, 'log.jsonl'), { force: true });
+    const { page, tabId } = await openFixture('long.html');
+    // Real words from top to bottom, between pictures heavy enough to put the PNG far over 25 MB.
+    await page.evaluate(() => {
+      document.body.textContent = '';
+      for (let i = 1; i <= 12; i++) {
+        const p = document.createElement('p');
+        p.style.cssText = 'margin:0;padding:40px;height:120px;background:#fff;color:#111;font:20px/1.5 Georgia,serif';
+        p.textContent = `Paragraph ${i} of twelve. The quick brown fox jumps over the lazy dog near marker number ${i * 111}.`;
+        const c = document.createElement('canvas');
+        c.width = 2560; c.height = 1300; c.style.cssText = 'display:block;width:100%;height:650px';
+        const x = c.getContext('2d'), d = x.createImageData(2560, 1300);
+        // A photo, near enough: soft shapes with grain, which PNG can't squeeze.
+        for (let k = 0, n = 0; k < d.data.length; k += 4, n++) {
+          const u = (n % 2560) / 2560, v = Math.floor(n / 2560) / 1300, g = () => (Math.random() - 0.5) * 36;
+          d.data[k] = 120 + 80 * Math.sin(u * 5 + i) + g(); d.data[k + 1] = 120 + 70 * Math.cos(v * 4 + i) + g(); d.data[k + 2] = 130 + 60 * Math.sin((u + v) * 4) + g(); d.data[k + 3] = 255;
+        }
+        x.putImageData(d, 0, 0);
+        document.body.append(p, c);
+      }
+    });
+    await worker.evaluate(async (id) => globalThis.tucketGrab.runCommand('shot-full', await chrome.tabs.get(id)), tabId);
+    const capture = await waitForCapture();
+    await capture.setViewport({ width: 1280, height: 860, deviceScaleFactor: 1 });
+    await capture.bringToFront();
+    const size = await capture.$$eval('.part img', async (imgs) => Promise.all(imgs.map(async (i) => ({ w: i.naturalWidth, h: i.naturalHeight, mb: (await (await fetch(i.src)).blob()).size / 1048576 }))));
+    check(size.length === 1 && size[0].h > 16383 && size[0].mb > 25, 'a tall, heavy page stays one picture', `${size[0].w}×${size[0].h}, ${size[0].mb.toFixed(0)} MB`);
+    await capture.waitForFunction(() => ['synced', 'failed'].includes(document.querySelector('#sync').dataset.state), { timeout: 120000 });
+    check(await capture.$eval('#sync', (e) => e.dataset.state) === 'synced', 'it still lands in Tucket, made small enough to fit', await capture.$eval('#sync', (e) => e.title));
+    const sent = (await hostLog()).find((e) => e.op === 'ingest');
+    check(sent && sent.data.bytes < 25 * 1048576, 'under Tucket’s 25 MB limit', `${(sent?.data.bytes / 1048576).toFixed(1)} MB ${sent?.data.type}`);
+    await capture.click('[data-tool="ocr"]');
+    await capture.waitForSelector('#result[open] #result-text:not([hidden])', { timeout: 180000 });
+    const text = await capture.$eval('#result-text', (t) => t.value);
+    const found = Array.from({ length: 12 }, (_, i) => new RegExp(`Paragraph ${i + 1} of twelve[^\\n]*${(i + 1) * 111}`).test(text)).filter(Boolean).length;
+    check(found >= 11, 'every line on a long page is read, top to bottom', `${found}/12`);
+    check(!(await hostLog()).some((e) => e.op === 'ocr'), 'by Grab itself: Tucket would shrink it past reading');
+    await capture.click('#result-close');
+    const dir = path.join(OUT, 'long');
+    await allowDownloads(dir);
+    await pickFormat(capture, 'webp');
+    let webps = [];
+    for (let i = 0; i < 80 && webps.length < 2; i++) { await sleep(400); webps = (await fs.readdir(dir)).filter((n) => n.endsWith('.webp')); }
+    check(webps.length === 2, 'WebP saves as two pictures instead of failing', webps.join(', '));
     await capture.close();
     await page.close();
   }
@@ -1369,7 +1472,7 @@ if (want('screens')) {
   await capture.click('#save-more');
   await capture.screenshot({ path: path.join(OUT, 'screen-capture-save-menu.png') });
   await capture.keyboard.press('Escape');
-  await capture.click('[data-tool="ocr"]');
+  await capture.click('[data-tool="cutout"]');
   await capture.waitForSelector('#upsell[open]');
   await sleep(300);
   await capture.screenshot({ path: path.join(OUT, 'screen-capture-upsell.png') });
